@@ -1,0 +1,25 @@
+#version 450
+layout(binding=0) readonly buffer A { float a[]; };
+layout(binding=1) readonly buffer B { float b[]; };
+layout(binding=2) readonly buffer C { float c[]; };
+layout(binding=3) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform parameter { int op; int width; int rows; int stride; int offset; int b_rows; } p;
+void main() {
+    int x = int(gl_GlobalInvocationID.x), r = int(gl_GlobalInvocationID.y);
+    if (x >= p.width || r >= p.rows) return;
+    int i = r * p.width + x;
+    float z;
+    if (p.op == 0) z = a[i] + b[(r % p.b_rows) * p.width + x];
+    if (p.op == 1) z = a[i] + b[i] * c[p.offset + x];
+    if (p.op == 2) z = a[i] * (1.0 + b[p.offset + p.width + x]) + b[p.offset + x];
+    if (p.op == 3) z = a[r * p.stride + p.offset + x];
+    if (p.op == 4) z = r < p.offset ? a[i] : b[i - p.offset * p.width];
+    if (p.op == 5) z = a[i] / (1.0 + exp(-a[i]));
+    if (p.op == 6) {
+        float u = a[i] * 0.7071067811865475, t = 1.0 / (1.0 + 0.3275911 * abs(u));
+        float poly = (((((1.061405429*t-1.453152027)*t)+1.421413741)*t-0.284496736)*t+0.254829592)*t;
+        z = 0.5 * a[i] * (1.0 + sign(u) * (1.0 - poly * exp(-u*u)));
+    }
+    if (p.op == 7) z = (4.0 * tanh(b[i] * 0.25) / (1.0 + exp(-b[i]))) * (25.0 * tanh(a[i] / 25.0));
+    y[i] = z;
+}

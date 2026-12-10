@@ -1,4 +1,31 @@
-# h3-hip.c
+# h3-hip.c — Anima & MOSS-Image Fork
+
+[alexhegit/h3-hip.c](https://github.com/alexhegit/h3-hip.c)（MIT）のフォーク版として、**Anima** および **MOSS-Image** の C++/HIP ネイティブ推論（プロンプト→PNG 全工程および単一ステップデノイザー）と Vulkan デノイザー（[nihui/h3-ncnn-vulkan](https://github.com/nihui/h3-ncnn-vulkan) 由来シェーダー／safetensors 読み込みを使用）を [`anima_moss/`](./anima_moss/README.md) に追加したリポジトリです。
+
+Fork of [alexhegit/h3-hip.c](https://github.com/alexhegit/h3-hip.c) adding standalone C++/HIP (and Vulkan denoiser) inference for **Anima** and **MOSS-Image** under [`anima_moss/`](./anima_moss/README.md), also referencing `safetensors` and the Vulkan projection shader from [nihui/h3-ncnn-vulkan](https://github.com/nihui/h3-ncnn-vulkan) (Apache-2.0; see [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md)).
+
+## 主な追加機能 / Highlights (`anima_moss/`)
+
+- **スタンドアロン C++/HIP パイプライン (`denoise_hip.exe generate`)**: Python や ComfyUI を起動せず、UTF-8 テキストプロンプトからトークナイズ（C++ SentencePiece / simdjson / Windows ICU）・テキストエンコード（Qwen3-0.6B + Anima LLM Adapter / Qwen3.5-9B DeltaNet INT8 ConvRot）・GPU Euler CFG サンプリング（`B=2` バッチ CFG）・Wan / Flux2 VAE デコード・PNG 保存までを一貫実行します（ATen C++/ROCm ライブラリを動的リンク）。
+- **MOSS `INT8_ConvRot` 直接ロード・融合 HIP カーネル**: `moss_image_base_int8_convrot.safetensors` を dense 変換なしで直接メモリマップ読み込みし、融合 Radix-4 FWHT-256（`RMSNorm+AdaLN+ConvRot+INT8` / `SiTU+ConvRot+INT8`）→ `hipblasLt` `I8×I8→I32` → ベクトル化 dequant＋in-place Residual で高速実行します。
+- **ComfyUI 準拠 `auto` / BF16 モード（変換ロス撤廃）**: デノイザー全演算をネイティブ BF16 で一貫実行し、Anima アダプター（BF16）、Anima Wan VAE（BF16）、MOSS Flux2 VAE（FP16）、ピン留めダブルバッファ H2D 転送、GPU バッファプールを組み込んでいます。
+- **ビルド済み Windows x64 (`gfx1151` / ROCm 10.3) バイナリ**: [Releases](https://github.com/Yasei-no-otoko/h3-hip.c-anima-moss/releases) からダウンロードできます。詳細なビルド・実行手順は [`anima_moss/README.md`](./anima_moss/README.md) を参照してください。
+
+### Radeon 8060S (`gfx1151`) 実測比較（ROCm 10.3 / PyTorch 2.17 / 公式 ComfyUI `5f0c464`）
+
+512×512・12ステップ・seed 42・プロンプト→PNG 全工程（モデル読込〜PNG保存含む、順次実行）:
+
+| モデル | 比較条件 | 公式 ComfyUI | ネイティブ壁時計 | ネイティブ内部 `total_s` | 速度比（壁時計 / 内部） | RGB8 RMSE |
+|---|---|---:|---:|---:|---:|---:|
+| **Anima** | `auto` (BF16) vs 公式 `auto` | 12.33 s | 13.97 s | **12.37 s** | 0.88× / **1.00×** | 4.704 |
+| **MOSS (INT8)** | `auto` INT8_ConvRot 直接 vs 公式 `auto` | 30.60 s | **27.79 s** | **25.81 s** | **1.10× / 1.19×** | 2.321 |
+| **MOSS (BF16)** | `auto` dense BF16 vs 公式 `auto` | 35.48 s | **32.42 s** | **30.28 s** | **1.09× / 1.17×** | 1.932 |
+| **Anima** | `bf16x2` vs 公式 FP32 | 34.94 s | **27.72 s** | **25.82 s** | **1.26× / 1.35×** | 0.842 |
+| **MOSS** | `bf16x2` vs 公式 FP32 | 288.41 s | **67.38 s** | **64.84 s** | **4.28× / 4.45×** | 0.264 |
+
+---
+
+# h3-hip.c (Upstream)
 
 HIP port of [antirez/h3.c](https://github.com/antirez/h3.c) for **AMD GPUs**.
 One tree, four supported products — pass `HIP_ARCH` to match the GPU you

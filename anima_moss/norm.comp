@@ -1,0 +1,42 @@
+#version 450
+layout(binding=0) readonly buffer A { float a[]; };
+layout(binding=1) readonly buffer W { float weight[]; };
+layout(binding=2) readonly buffer PE { float pe[]; };
+layout(binding=3) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform parameter { int width; int group; int rms; int rotate; } p;
+shared float scratch[64];
+float reduce_sum(float v) {
+    uint lane = gl_LocalInvocationID.x;
+    scratch[lane] = v;
+    barrier();
+    for (uint step = 32; step > 0; step >>= 1) {
+        if (lane < step) scratch[lane] += scratch[lane + step];
+        barrier();
+    }
+    float total = scratch[0];
+    barrier();
+    return total;
+}
+void main() {
+    int lane = int(gl_LocalInvocationID.x), r = int(gl_WorkGroupID.y);
+    int base = r*p.width + int(gl_WorkGroupID.x)*p.group;
+    float mean = 0.0;
+    if (p.rms == 0) {
+        for (int j=lane; j<p.group; j+=64) mean += a[base+j];
+        mean = reduce_sum(mean) / p.group;
+    }
+    float ss = 0.0;
+    for (int j=lane; j<p.group; j+=64) { float v = a[base+j]-mean; ss += v*v; }
+    float inv = inversesqrt(reduce_sum(ss)/p.group + 1e-6);
+    for (int j=lane; j<p.group; j+=64) {
+        float v = (a[base+j]-mean)*inv;
+        if (p.rms != 0) v *= weight[j];
+        if (p.rotate != 0) {
+            int half_d = p.group/2, k = j % half_d, other = (j+half_d)%p.group;
+            int pos = 2*(r*half_d+k);
+            float rot = a[base+other]*inv*weight[other];
+            v = v*pe[pos] + (j < half_d ? -rot : rot)*pe[pos+1];
+        }
+        y[base+j] = v;
+    }
+}

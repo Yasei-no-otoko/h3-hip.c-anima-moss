@@ -47,3 +47,13 @@ h3_hip_sdpa_long
 # Python bytecode (ComfyUI imports integrations/comfyui in place)
 __pycache__/
 *.pyc
+
+# Windows / CMake builds and local model checkpoints
+build*/
+*.exe
+*.dll
+*.obj
+*.lib
+*.exp
+*.pdb
+*.safetensors

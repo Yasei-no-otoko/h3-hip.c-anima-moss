@@ -30,3 +30,20 @@ SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
 CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+---
+
+## nihui/h3-ncnn-vulkan
+
+`anima_moss/third_party/h3-ncnn-vulkan/src/{safetensors.h,safetensors.cpp,artifact_hash.h,shader/h3ffn.comp}`
+are taken from [nihui/h3-ncnn-vulkan](https://github.com/nihui/h3-ncnn-vulkan/tree/cddc76b661c5ceb1c5df67fc32e474adb7a2028c)
+under the Apache License, Version 2.0 (full license text in
+`anima_moss/third_party/h3-ncnn-vulkan/LICENSE-APACHE-2.0.txt`).
+
+## Runtime and build dependencies for `anima_moss/`
+
+- **simdjson** (https://github.com/simdjson/simdjson) — Apache License 2.0 / MIT.
+  Prebuilt Windows releases bundle `simdjson.dll`.
+- **ncnn** (https://github.com/Tencent/ncnn) — BSD-3-Clause.
+- **SentencePiece** (https://github.com/google/sentencepiece) — Apache License 2.0.
+- **ROCm / PyTorch LibTorch (ATen)** — linked dynamically at runtime (not redistributed in source or release archives).

@@ -1,0 +1,5 @@
+#pragma once
+constexpr char projection_shader[] = R"glsl(@projection@)glsl";
+constexpr char ops_shader[] = R"glsl(@ops@)glsl";
+constexpr char norm_shader[] = R"glsl(@norm@)glsl";
+constexpr char attention_shader[] = R"glsl(@attention@)glsl";
