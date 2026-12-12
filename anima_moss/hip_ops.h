@@ -1,6 +1,8 @@
 #pragma once
 #include "h3_kernels.h"
+#include <atomic>
 #include <charconv>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <hip/hip_bfloat16.h>
@@ -8,8 +10,11 @@
 #include <hipblas/hipblas.h>
 #include <hipblaslt/hipblaslt.h>
 #include <memory>
+#include <mutex>
 #include <string_view>
+#include <thread>
 #include <tuple>
+#include <type_traits>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -154,9 +159,21 @@ class HipSafeTensors
 
 public:
     std::map<string, HipTensorInfo> tensors;
+    string file_path;
+#ifdef _WIN32
+    std::wstring wide_path;
+#endif
 
-    explicit HipSafeTensors(const string& path) : mapped(path)
+    explicit HipSafeTensors(const string& path) : mapped(path), file_path(path)
     {
+#ifdef _WIN32
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+        if (wlen > 0)
+        {
+            wide_path.resize(wlen - 1);
+            MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wide_path.data(), wlen);
+        }
+#endif
         uint64_t hlen = 0, file_size = 0;
         string header;
         if (mapped.base && mapped.size >= 8)
@@ -337,23 +354,32 @@ __device__ __forceinline__ float wave_max(float v)
     return v;
 }
 
-__device__ __forceinline__ float fwht256_block(float v, float* smem, int tid)
+// Bank-conflict-free Radix-4 FWHT-256 using wave32 shfl_xor + 2-buffer 16x16 transpose (2 syncthreads vs 9).
+__device__ __forceinline__ float fwht256_block(float v, float smem[2][272], int tid)
 {
-    smem[tid] = v;
-    __syncthreads();
-    #pragma unroll
-    for (int s = 1; s < 256; s <<= 2)
     {
-        int lane = (tid / s) & 3;
-        int base = tid - lane * s;
-        float a = smem[base], b = smem[base + s], c = smem[base + 2 * s], d = smem[base + 3 * s];
-        float sum = a + b + c + d;
-        float out = sum - 2.f * (lane == 0 ? d : (lane == 1 ? c : (lane == 2 ? b : a)));
-        __syncthreads();
-        smem[tid] = out;
-        __syncthreads();
+        float v1 = __shfl_xor(v, 1, 32), v2 = __shfl_xor(v, 2, 32), v3 = __shfl_xor(v, 3, 32);
+        v = (v + v1 + v2 + v3) - 2.f * v3;
     }
-    return smem[tid] * 0.0625f;
+    {
+        float v1 = __shfl_xor(v, 4, 32), v2 = __shfl_xor(v, 8, 32), v3 = __shfl_xor(v, 12, 32);
+        v = (v + v1 + v2 + v3) - 2.f * v3;
+    }
+    int lo = tid & 15, hi = tid >> 4;
+    smem[0][lo * 17 + hi] = v;
+    __syncthreads();
+    v = smem[0][hi * 17 + lo];
+    {
+        float v1 = __shfl_xor(v, 1, 32), v2 = __shfl_xor(v, 2, 32), v3 = __shfl_xor(v, 3, 32);
+        v = (v + v1 + v2 + v3) - 2.f * v3;
+    }
+    {
+        float v1 = __shfl_xor(v, 4, 32), v2 = __shfl_xor(v, 8, 32), v3 = __shfl_xor(v, 12, 32);
+        v = (v + v1 + v2 + v3) - 2.f * v3;
+    }
+    smem[1][hi * 17 + lo] = v;
+    __syncthreads();
+    return smem[1][lo * 17 + hi] * 0.0625f;
 }
 
 static __global__ void split_bf16(const float* x, hip_bfloat16* hi, hip_bfloat16* lo, int count)
@@ -580,6 +606,105 @@ static __global__ void rmsnorm_rope_bf16_k(const hip_bfloat16* src, const hip_bf
     out[lane + 64] = hip_bfloat16(b);
 }
 
+// Fused QKV split + head-wise Q/K RMSNorm (d=128) + split-half RoPE + V copy in BF16 (1 launch instead of 3).
+static __global__ void qkv_norm_rope_v_bf16_k(const hip_bfloat16* __restrict__ qkv,
+                                              const hip_bfloat16* __restrict__ qw,
+                                              const hip_bfloat16* __restrict__ kw,
+                                              const float* __restrict__ pe,
+                                              hip_bfloat16* __restrict__ q_out,
+                                              hip_bfloat16* __restrict__ k_out,
+                                              hip_bfloat16* __restrict__ v_out,
+                                              int width, int pe_rows)
+{
+    __shared__ float wsq_q[2], wsq_k[2];
+    int row = blockIdx.x, head = blockIdx.y, lane = threadIdx.x;
+    const hip_bfloat16* base = qkv + size_t(row) * (3 * width) + head * 128;
+    const hip_bfloat16* qin = base;
+    const hip_bfloat16* kin = base + width;
+    const hip_bfloat16* vin = base + 2 * width;
+
+    float qa = float(qin[lane]), qb = float(qin[lane + 64]);
+    float ka = float(kin[lane]), kb = float(kin[lane + 64]);
+    float qsq = wave_sum(qa * qa + qb * qb);
+    float ksq = wave_sum(ka * ka + kb * kb);
+    if ((lane & 31) == 0) { wsq_q[lane >> 5] = qsq; wsq_k[lane >> 5] = ksq; }
+    __syncthreads();
+    float qinv = rsqrtf((wsq_q[0] + wsq_q[1]) * 0.0078125f + 1e-6f);
+    float kinv = rsqrtf((wsq_k[0] + wsq_k[1]) * 0.0078125f + 1e-6f);
+    qa = qa * qinv * float(qw[lane]);
+    qb = qb * qinv * float(qw[lane + 64]);
+    ka = ka * kinv * float(kw[lane]);
+    kb = kb * kinv * float(kw[lane + 64]);
+    if (pe)
+    {
+        int prow = row % pe_rows;
+        float cs = pe[prow * 128 + 2 * lane], sn = pe[prow * 128 + 2 * lane + 1];
+        float rqa = qa * cs - qb * sn, rqb = qa * sn + qb * cs;
+        float rka = ka * cs - kb * sn, rkb = ka * sn + kb * cs;
+        qa = rqa; qb = rqb; ka = rka; kb = rkb;
+    }
+    size_t out_off = size_t(row) * width + head * 128;
+    q_out[out_off + lane] = hip_bfloat16(qa);
+    q_out[out_off + lane + 64] = hip_bfloat16(qb);
+    k_out[out_off + lane] = hip_bfloat16(ka);
+    k_out[out_off + lane + 64] = hip_bfloat16(kb);
+    v_out[out_off + lane] = vin[lane];
+    v_out[out_off + lane + 64] = vin[lane + 64];
+}
+
+// Fused dequant(i32_ws) + Q/K RMSNorm (d=128) + RoPE + V write in BF16 (skips 38MB BF16 QKV roundtrip!).
+static __global__ void dequant_qkv_norm_rope_v_bf16_k(const int32_t* __restrict__ in,
+                                                      const float* __restrict__ row_s,
+                                                      const float* __restrict__ col_s, int col_s_count,
+                                                      const hip_bfloat16* __restrict__ qw,
+                                                      const hip_bfloat16* __restrict__ kw,
+                                                      const float* __restrict__ pe,
+                                                      hip_bfloat16* __restrict__ q_out,
+                                                      hip_bfloat16* __restrict__ k_out,
+                                                      hip_bfloat16* __restrict__ v_out,
+                                                      int width, int pe_rows)
+{
+    __shared__ float wsq_q[2], wsq_k[2];
+    int row = blockIdx.x, head = blockIdx.y, lane = threadIdx.x;
+    float rs = row_s[row];
+    int hcol = head * 128;
+    const int32_t* base = in + size_t(row) * (3 * width) + hcol;
+    auto cs = [&](int idx) { return rs * col_s[col_s_count == 1 ? 0 : idx]; };
+
+    float qa = float(hip_bfloat16(float(base[lane]) * cs(hcol + lane)));
+    float qb = float(hip_bfloat16(float(base[lane + 64]) * cs(hcol + lane + 64)));
+    float ka = float(hip_bfloat16(float(base[width + lane]) * cs(width + hcol + lane)));
+    float kb = float(hip_bfloat16(float(base[width + lane + 64]) * cs(width + hcol + lane + 64)));
+    hip_bfloat16 va = hip_bfloat16(float(base[2 * width + lane]) * cs(2 * width + hcol + lane));
+    hip_bfloat16 vb = hip_bfloat16(float(base[2 * width + lane + 64]) * cs(2 * width + hcol + lane + 64));
+
+    float qsq = wave_sum(qa * qa + qb * qb);
+    float ksq = wave_sum(ka * ka + kb * kb);
+    if ((lane & 31) == 0) { wsq_q[lane >> 5] = qsq; wsq_k[lane >> 5] = ksq; }
+    __syncthreads();
+    float qinv = rsqrtf((wsq_q[0] + wsq_q[1]) * 0.0078125f + 1e-6f);
+    float kinv = rsqrtf((wsq_k[0] + wsq_k[1]) * 0.0078125f + 1e-6f);
+    qa = qa * qinv * float(qw[lane]);
+    qb = qb * qinv * float(qw[lane + 64]);
+    ka = ka * kinv * float(kw[lane]);
+    kb = kb * kinv * float(kw[lane + 64]);
+    if (pe)
+    {
+        int prow = row % pe_rows;
+        float c = pe[prow * 128 + 2 * lane], s = pe[prow * 128 + 2 * lane + 1];
+        float rqa = qa * c - qb * s, rqb = qa * s + qb * c;
+        float rka = ka * c - kb * s, rkb = ka * s + kb * c;
+        qa = rqa; qb = rqb; ka = rka; kb = rkb;
+    }
+    size_t out_off = size_t(row) * width + hcol;
+    q_out[out_off + lane] = hip_bfloat16(qa);
+    q_out[out_off + lane + 64] = hip_bfloat16(qb);
+    k_out[out_off + lane] = hip_bfloat16(ka);
+    k_out[out_off + lane + 64] = hip_bfloat16(kb);
+    v_out[out_off + lane] = va;
+    v_out[out_off + lane + 64] = vb;
+}
+
 static __global__ void rotate_pairs(float* x, const float* pe, int width, int count)
 {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -626,7 +751,7 @@ static __global__ void cross_attention_k(const T* q, const T* k, const T* v, T* 
 template<typename InT, bool RoundBf16>
 static __global__ void convrot256_quant_k(const InT* x, int8_t* q, float* scales, int k)
 {
-    __shared__ float smem[256], wmax[8];
+    __shared__ float smem[2][272], wmax[8];
     int r = blockIdx.x, tid = threadIdx.x, g = k >> 8;
     float rot[32];
     float tmax = 0.f;
@@ -659,7 +784,7 @@ static __global__ void rms_adaln_convrot256_quant_bf16_k(const hip_bfloat16* x, 
                                                          const hip_bfloat16* mod, int mod_offset,
                                                          int8_t* q, float* scales, int k)
 {
-    __shared__ float smem[256], wred[8];
+    __shared__ float smem[2][272], wred[8];
     int r = blockIdx.x, tid = threadIdx.x, g = k >> 8;
     float vals[32];
     const hip_bfloat16* row = x + size_t(r) * k;
@@ -709,7 +834,7 @@ static __global__ void rms_adaln_convrot256_quant_bf16_k(const hip_bfloat16* x, 
 
 static __global__ void situ_convrot256_quant_bf16_k(const hip_bfloat16* x, int8_t* q, float* scales, int k)
 {
-    __shared__ float smem[256], wmax[8];
+    __shared__ float smem[2][272], wmax[8];
     int r = blockIdx.x, tid = threadIdx.x, g = k >> 8;
     float rot[32];
     float tmax = 0.f;
@@ -738,6 +863,59 @@ static __global__ void situ_convrot256_quant_bf16_k(const hip_bfloat16* x, int8_
     int8_t* qrow = q + size_t(r) * k;
     for (int i = 0; i < g; ++i)
         qrow[(i << 8) + tid] = static_cast<int8_t>(fminf(fmaxf(rintf(rot[i] * inv), -128.f), 127.f));
+}
+
+// Fused dequant(i32_ws) + SiTU + FWHT-256 + rowwise INT8 quant: eliminates 68MB BF16 up_gate roundtrip per layer!
+static __global__ void dequant_situ_convrot256_quant_k(const int32_t* __restrict__ in,
+                                                       const float* __restrict__ in_row_s,
+                                                       const float* __restrict__ in_col_s, int col_s_count,
+                                                       int8_t* __restrict__ q, float* __restrict__ out_scales, int k)
+{
+    __shared__ float smem[2][272], wmax[8];
+    int r = blockIdx.x, tid = threadIdx.x, g = k >> 8;
+    float rot[32];
+    float tmax = 0.f;
+    float rs = in_row_s[r];
+    const int32_t* row = in + size_t(r) * (2 * k);
+    for (int i = 0; i < g; ++i)
+    {
+        int col = (i << 8) + tid;
+        float sh = rs * in_col_s[col_s_count == 1 ? 0 : col];
+        float sg = rs * in_col_s[col_s_count == 1 ? 0 : k + col];
+        float h = float(hip_bfloat16(float(row[col]) * sh));
+        float gate = float(hip_bfloat16(float(row[k + col]) * sg));
+        float act = (4.f * tanhf(.25f * gate) / (1.f + expf(-gate))) * (25.f * tanhf(h / 25.f));
+        float v = float(hip_bfloat16(fwht256_block(act, smem, tid)));
+        rot[i] = v;
+        tmax = fmaxf(tmax, fabsf(v));
+    }
+    tmax = wave_max(tmax);
+    if ((tid & 31) == 0) wmax[tid >> 5] = tmax;
+    __syncthreads();
+    if (tid == 0)
+    {
+        float m = 0.f;
+        for (int i = 0; i < 8; ++i) m = fmaxf(m, wmax[i]);
+        wmax[0] = fmaxf(m / 127.f, 1e-30f);
+        out_scales[r] = wmax[0];
+    }
+    __syncthreads();
+    float inv = 1.f / wmax[0];
+    int8_t* qrow = q + size_t(r) * k;
+    for (int i = 0; i < g; ++i)
+        qrow[(i << 8) + tid] = static_cast<int8_t>(fminf(fmaxf(rintf(rot[i] * inv), -128.f), 127.f));
+}
+
+// Fused split + SiTU in BF16 (eliminates two 34MB Slice copies per MOSS dense BF16 layer).
+static __global__ void situ_split_bf16_k(const hip_bfloat16* __restrict__ up_gate,
+                                         hip_bfloat16* __restrict__ out, int half, int count)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    int r = i / half, c = i % half;
+    const hip_bfloat16* row = up_gate + size_t(r) * (2 * half);
+    float h = float(row[c]), g = float(row[half + c]);
+    out[i] = hip_bfloat16((4.f * tanhf(.25f * g) / (1.f + expf(-g))) * (25.f * tanhf(h / 25.f)));
 }
 
 template<typename OutT>
@@ -789,6 +967,18 @@ class Backend
         hipblasLtMatmulAlgo_t algo{};
     };
 
+    struct LtCacheEntry
+    {
+        uint32_t magic;
+        uint32_t version;
+        int32_t hip_ver;
+        char arch[32];
+        int32_t mode, m, k, n;
+        int32_t use_lt;
+        hipblasLtMatmulAlgo_t algo;
+    };
+    static_assert(std::is_trivially_copyable_v<hipblasLtMatmulAlgo_t>, "hipblasLtMatmulAlgo_t must be POD");
+
     struct Pool
     {
         std::map<size_t, vector<void*>> free_list;
@@ -801,8 +991,9 @@ class Backend
     };
 
     static constexpr size_t lt_ws_bytes = 32 * 1024 * 1024;
-    static constexpr size_t pin_chunk = 16 * 1024 * 1024;
+    static constexpr size_t pin_chunk = 32 * 1024 * 1024;
     std::shared_ptr<Pool> pool = std::make_shared<Pool>();
+    std::shared_ptr<void> weight_arena;
     hipblasHandle_t blas;
     hipblasLtHandle_t lt;
     void* lt_ws = nullptr;
@@ -817,7 +1008,50 @@ class Backend
     float* row_scale_ws = nullptr;
     size_t row_scale_cap = 0;
     std::map<std::tuple<int, int, int, int>, LtPlan> lt_plans;
+    std::map<std::tuple<int, int, int, int>, LtCacheEntry> lt_disk_cache;
+    string lt_cache_path;
+    char dev_arch[32] = {};
+    int32_t hip_runtime_ver = 0;
     Tensor ones, zeros;
+
+    void load_lt_cache()
+    {
+#ifdef _WIN32
+        const char* tmp = std::getenv("TEMP");
+        if (!tmp || !*tmp) tmp = std::getenv("LOCALAPPDATA");
+        if (!tmp || !*tmp) return;
+        lt_cache_path = string(tmp) + "\\anima_moss_lt_cache_v1.bin";
+#else
+        lt_cache_path = "/tmp/anima_moss_lt_cache_v1.bin";
+#endif
+        std::ifstream in(lt_cache_path, std::ios::binary);
+        if (!in) return;
+        LtCacheEntry e{};
+        while (in.read(reinterpret_cast<char*>(&e), sizeof(e)))
+        {
+            if (e.magic == 0x4C544331u && e.version == 1u && e.hip_ver == hip_runtime_ver &&
+                std::memcmp(e.arch, dev_arch, sizeof(dev_arch)) == 0)
+            {
+                lt_disk_cache[std::make_tuple(e.mode, e.m, e.k, e.n)] = e;
+            }
+        }
+    }
+
+    void append_lt_cache(int mode, int m, int k, int n, bool use_lt, const hipblasLtMatmulAlgo_t& algo)
+    {
+        if (lt_cache_path.empty()) return;
+        LtCacheEntry e{};
+        e.magic = 0x4C544331u;
+        e.version = 1u;
+        e.hip_ver = hip_runtime_ver;
+        std::memcpy(e.arch, dev_arch, sizeof(dev_arch));
+        e.mode = mode; e.m = m; e.k = k; e.n = n;
+        e.use_lt = use_lt ? 1 : 0;
+        e.algo = algo;
+        lt_disk_cache[std::make_tuple(mode, m, k, n)] = e;
+        std::ofstream out(lt_cache_path, std::ios::binary | std::ios::app);
+        if (out) out.write(reinterpret_cast<const char*>(&e), sizeof(e));
+    }
 
     void copy_h2d_staged(void* dst, const void* src, size_t bytes)
     {
@@ -882,89 +1116,98 @@ class Backend
         blas_check(hipblasLtMatrixLayoutCreate(&plan.lb, ab_type, k, m, k));
         blas_check(hipblasLtMatrixLayoutCreate(&plan.lc, cd_type, n, m, n));
 
-        hipblasLtMatmulPreference_t pref;
-        size_t ws = lt_ws_bytes;
-        blas_check(hipblasLtMatmulPreferenceCreate(&pref));
-        blas_check(hipblasLtMatmulPreferenceSetAttribute(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
-        hipblasLtMatmulHeuristicResult_t heur[16];
-        int found = 0;
-        blas_check(hipblasLtMatmulAlgoGetHeuristic(lt, plan.desc, plan.la, plan.lb, plan.lc, plan.lc, pref, 16, heur, &found));
-        (void)hipblasLtMatmulPreferenceDestroy(pref);
-
-        if (found > 0 && mode == 3)
+        bool cache_hit = false;
+        auto cit = lt_disk_cache.find(key);
+        if (cit != lt_disk_cache.end())
         {
-            for (int i = 0; i < found; ++i)
+            if (!cit->second.use_lt)
             {
-                if (heur[i].state == HIPBLAS_STATUS_SUCCESS && heur[i].workspaceSize <= lt_ws_bytes)
-                {
-                    plan.use_lt = true;
-                    plan.algo = heur[i].algo;
-                    break;
-                }
+                cache_hit = true;
+                plan.use_lt = false;
+            }
+            else if (cit->second.algo.max_workspace_bytes <= lt_ws_bytes)
+            {
+                cache_hit = true;
+                plan.use_lt = true;
+                plan.algo = cit->second.algo;
             }
         }
-        else if (found > 0)
+
+        if (!cache_hit)
         {
-            const float one_f = 1.f, zero_f = 0.f;
-            const int32_t one_i = 1, zero_i = 0;
-            const void* alpha = mode == 3 ? static_cast<const void*>(&one_i) : static_cast<const void*>(&one_f);
-            const void* beta0 = mode == 3 ? static_cast<const void*>(&zero_i) : static_cast<const void*>(&zero_f);
-            hipEvent_t e0, e1;
-            hip_check(hipEventCreate(&e0));
-            hip_check(hipEventCreate(&e1));
-            auto time_op = [&](auto&& fn) {
-                fn();
-                hip_check(hipEventRecord(e0, nullptr));
-                fn();
-                fn();
-                hip_check(hipEventRecord(e1, nullptr));
-                hip_check(hipEventSynchronize(e1));
-                float ms = 0.f;
-                hip_check(hipEventElapsedTime(&ms, e0, e1));
-                return ms;
-            };
+            hipblasLtMatmulPreference_t pref;
+            size_t ws = lt_ws_bytes;
+            blas_check(hipblasLtMatmulPreferenceCreate(&pref));
+            blas_check(hipblasLtMatmulPreferenceSetAttribute(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
+            hipblasLtMatmulHeuristicResult_t heur[16];
+            int found = 0;
+            blas_check(hipblasLtMatmulAlgoGetHeuristic(lt, plan.desc, plan.la, plan.lb, plan.lc, plan.lc, pref, 16, heur, &found));
+            (void)hipblasLtMatmulPreferenceDestroy(pref);
 
-            float best_ms = 1e30f;
-            if (mode == 0)
+            if (found > 0)
             {
-                best_ms = time_op([&] {
-                    blas_check(hipblasSgemm(blas, HIPBLAS_OP_T, HIPBLAS_OP_N, n, m, k, &one_f,
-                                            static_cast<const float*>(w_ptr), k, static_cast<const float*>(x_ptr), k,
-                                            &zero_f, static_cast<float*>(y_ptr), n));
-                });
-            }
-            else if (mode == 1 && k % 32 == 0)
-            {
-                h3_linear_args args{unsigned(m), unsigned(k), unsigned(n), 0};
-                best_ms = time_op([&] {
-                    check(h3_launch_linear_bf16a_wbf16(static_cast<const uint16_t*>(x_ptr),
-                          static_cast<const uint16_t*>(w_ptr), nullptr, static_cast<float*>(y_ptr), &args, nullptr), "H3 BF16 WMMA failed");
-                    check(h3_launch_linear_bf16a_wbf16(static_cast<const uint16_t*>(x_lo_ptr),
-                          static_cast<const uint16_t*>(w_ptr), nullptr, static_cast<float*>(y_ptr), &args, nullptr), "H3 BF16 WMMA failed");
-                });
-            }
+                const float one_f = 1.f, zero_f = 0.f;
+                const int32_t one_i = 1, zero_i = 0;
+                const void* alpha = mode == 3 ? static_cast<const void*>(&one_i) : static_cast<const void*>(&one_f);
+                const void* beta0 = mode == 3 ? static_cast<const void*>(&zero_i) : static_cast<const void*>(&zero_f);
+                hipEvent_t e0, e1;
+                hip_check(hipEventCreate(&e0));
+                hip_check(hipEventCreate(&e1));
+                auto time_op = [&](auto&& fn) {
+                    fn();
+                    hip_check(hipEventRecord(e0, nullptr));
+                    fn();
+                    fn();
+                    hip_check(hipEventRecord(e1, nullptr));
+                    hip_check(hipEventSynchronize(e1));
+                    float ms = 0.f;
+                    hip_check(hipEventElapsedTime(&ms, e0, e1));
+                    return ms;
+                };
 
-            int limit = mode == 2 ? std::min(found, 8) : found;
-            for (int i = 0; i < limit; ++i)
-            {
-                if (heur[i].state != HIPBLAS_STATUS_SUCCESS || heur[i].workspaceSize > lt_ws_bytes)
-                    continue;
-                float ms = time_op([&] {
-                    blas_check(hipblasLtMatmul(lt, plan.desc, alpha, w_ptr, plan.la, x_ptr, plan.lb, beta0,
-                                               y_ptr, plan.lc, y_ptr, plan.lc, &heur[i].algo, lt_ws, lt_ws_bytes, nullptr));
-                    if (mode == 1)
-                        blas_check(hipblasLtMatmul(lt, plan.desc, &one_f, w_ptr, plan.la, x_lo_ptr, plan.lb, &one_f,
-                                                   y_ptr, plan.lc, y_ptr, plan.lc, &heur[i].algo, lt_ws, lt_ws_bytes, nullptr));
-                });
-                if (ms < best_ms)
+                float best_ms = 1e30f;
+                if (mode == 0)
                 {
-                    best_ms = ms;
-                    plan.use_lt = true;
-                    plan.algo = heur[i].algo;
+                    best_ms = time_op([&] {
+                        blas_check(hipblasSgemm(blas, HIPBLAS_OP_T, HIPBLAS_OP_N, n, m, k, &one_f,
+                                                static_cast<const float*>(w_ptr), k, static_cast<const float*>(x_ptr), k,
+                                                &zero_f, static_cast<float*>(y_ptr), n));
+                    });
                 }
+                else if (mode == 1 && k % 32 == 0)
+                {
+                    h3_linear_args args{unsigned(m), unsigned(k), unsigned(n), 0};
+                    best_ms = time_op([&] {
+                        check(h3_launch_linear_bf16a_wbf16(static_cast<const uint16_t*>(x_ptr),
+                              static_cast<const uint16_t*>(w_ptr), nullptr, static_cast<float*>(y_ptr), &args, nullptr), "H3 BF16 WMMA failed");
+                        check(h3_launch_linear_bf16a_wbf16(static_cast<const uint16_t*>(x_lo_ptr),
+                              static_cast<const uint16_t*>(w_ptr), nullptr, static_cast<float*>(y_ptr), &args, nullptr), "H3 BF16 WMMA failed");
+                    });
+                }
+
+                int limit = (mode == 2 || mode == 3) ? std::min(found, 8) : found;
+                for (int i = 0; i < limit; ++i)
+                {
+                    if (heur[i].state != HIPBLAS_STATUS_SUCCESS || heur[i].workspaceSize > lt_ws_bytes)
+                        continue;
+                    float ms = time_op([&] {
+                        blas_check(hipblasLtMatmul(lt, plan.desc, alpha, w_ptr, plan.la, x_ptr, plan.lb, beta0,
+                                                   y_ptr, plan.lc, y_ptr, plan.lc, &heur[i].algo, lt_ws, lt_ws_bytes, nullptr));
+                        if (mode == 1)
+                            blas_check(hipblasLtMatmul(lt, plan.desc, &one_f, w_ptr, plan.la, x_lo_ptr, plan.lb, &one_f,
+                                                       y_ptr, plan.lc, y_ptr, plan.lc, &heur[i].algo, lt_ws, lt_ws_bytes, nullptr));
+                    });
+                    if (ms < best_ms)
+                    {
+                        best_ms = ms;
+                        plan.use_lt = true;
+                        plan.algo = heur[i].algo;
+                    }
+                }
+                (void)hipEventDestroy(e0);
+                (void)hipEventDestroy(e1);
             }
-            (void)hipEventDestroy(e0);
-            (void)hipEventDestroy(e1);
+            append_lt_cache(mode, m, k, n, plan.use_lt, plan.algo);
         }
 
         if (!plan.use_lt)
@@ -1020,8 +1263,11 @@ protected:
         return {p, [](void* ptr) { if (hipFree(ptr) != hipSuccess) std::terminate(); }};
     }
 
-    Backend(const Device&, int mode = 0) : projection_mode(mode)
+    Backend(const Device& dev, int mode = 0) : projection_mode(mode)
     {
+        std::strncpy(dev_arch, dev.props.gcnArchName, sizeof(dev_arch) - 1);
+        (void)hipRuntimeGetVersion(&hip_runtime_ver);
+        load_lt_cache();
         // FP32 SDPA benefits from H3's batched hipBLAS path on RDNA; BF16 mode uses H3's WMMA flash kernel.
         if (!std::getenv("H3_SDPA_HIPBLAS"))
         {
@@ -1064,6 +1310,298 @@ protected:
         (void)hipblasLtDestroy(lt);
         h3_kernels_release_scratch();
         (void)hipblasDestroy(blas);
+    }
+
+    struct BulkSpec
+    {
+        string key;
+        const HipTensorInfo* info = nullptr;
+        int w = 0, h = 0;
+        bool want_bf16 = false;
+        bool is_i8 = false;
+        int convrot_gs = 0;
+        const HipTensorInfo* scale_info = nullptr;
+    };
+
+    void bulk_upload_weights(const HipSafeTensors& file, const vector<BulkSpec>& specs, std::map<string, Tensor>& out_map)
+    {
+        if (specs.empty()) return;
+
+        struct Task
+        {
+            int spec_idx = 0;
+            bool is_scale = false;
+            const HipTensorInfo* info = nullptr;
+            bool want_bf16 = false;
+            bool is_i8 = false;
+            bool direct = false;
+            size_t count = 0;
+            size_t dst_bytes = 0;
+            size_t arena_off = 0;
+        };
+
+        auto align256 = [](size_t v) { return (v + 255) & ~size_t(255); };
+        vector<Task> direct_tasks, conv_tasks;
+        direct_tasks.reserve(specs.size() * 2);
+        size_t total_raw_bytes = 0;
+
+        for (int idx = 0; idx < int(specs.size()); ++idx)
+        {
+            const auto& sp = specs[idx];
+            if (sp.is_i8)
+            {
+                Task tw{idx, false, sp.info, false, true, true, size_t(area(sp.w, sp.h)), size_t(sp.info->bytes), 0};
+                direct_tasks.push_back(tw);
+                total_raw_bytes += size_t(sp.info->bytes);
+                bool sc_direct = sp.scale_info->type == HipTensorInfo::F32;
+                Task ts{idx, true, sp.scale_info, false, false, sc_direct, size_t(sp.scale_info->elements),
+                        size_t(sp.scale_info->elements) * 4, 0};
+                (sc_direct ? direct_tasks : conv_tasks).push_back(ts);
+                total_raw_bytes += size_t(sp.scale_info->bytes);
+            }
+            else
+            {
+                size_t cnt = size_t(area(sp.w, sp.h));
+                bool dir = (sp.want_bf16 && sp.info->type == HipTensorInfo::BF16) ||
+                           (!sp.want_bf16 && sp.info->type == HipTensorInfo::F32);
+                Task t{idx, false, sp.info, sp.want_bf16, false, dir, cnt, cnt * (sp.want_bf16 ? 2 : 4), 0};
+                (dir ? direct_tasks : conv_tasks).push_back(t);
+                total_raw_bytes += size_t(sp.info->bytes);
+            }
+        }
+
+        std::sort(direct_tasks.begin(), direct_tasks.end(),
+                  [](const Task& a, const Task& b) { return a.info->offset < b.info->offset; });
+        std::sort(conv_tasks.begin(), conv_tasks.end(),
+                  [](const Task& a, const Task& b) { return a.info->offset < b.info->offset; });
+
+        size_t cur = 0;
+        for (auto& t : direct_tasks) { t.arena_off = cur; cur = align256(cur + t.dst_bytes); }
+        const size_t direct_bytes = cur;
+        for (auto& t : conv_tasks) { t.arena_off = cur; cur = align256(cur + t.dst_bytes); }
+        const size_t total_arena_bytes = std::max<size_t>(cur, 256);
+
+        weight_arena = alloc_bytes(total_arena_bytes);
+        uint8_t* arena_base = static_cast<uint8_t*>(weight_arena.get());
+
+        struct Slice { uint64_t foff; size_t dst_off; size_t len; };
+        constexpr size_t max_slice = 2 * 1024 * 1024;
+#ifdef _WIN32
+        vector<HANDLE> fhandles;
+        if (!file.wide_path.empty())
+        {
+            fhandles.reserve(16);
+            for (int t = 0; t < 16; ++t)
+            {
+                HANDLE h = CreateFileW(file.wide_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (h == INVALID_HANDLE_VALUE) { for (auto x : fhandles) CloseHandle(x); fhandles.clear(); break; }
+                fhandles.push_back(h);
+            }
+        }
+#endif
+        const int nthr =
+#ifdef _WIN32
+            !fhandles.empty() ? int(fhandles.size()) : 1;
+#else
+            1;
+#endif
+
+        // Persistent worker pool for the duration of bulk_upload_weights.
+        std::mutex mu;
+        std::condition_variable cv_go, cv_done;
+        const vector<Slice>* cur_slices = nullptr;
+        uint8_t* cur_dst = nullptr;
+        std::atomic<size_t> next_slice{0};
+        int active_workers = 0;
+        uint64_t epoch = 0;
+        bool stop_pool = false;
+        vector<std::thread> workers;
+        workers.reserve(nthr);
+        for (int tid = 0; tid < nthr; ++tid)
+        {
+            workers.emplace_back([&, tid] {
+                uint64_t seen = 0;
+                for (;;)
+                {
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv_go.wait(lk, [&] { return stop_pool || epoch != seen; });
+                        if (stop_pool) return;
+                        seen = epoch;
+                    }
+                    const auto& sl = *cur_slices;
+                    uint8_t* dst = cur_dst;
+                    for (;;)
+                    {
+                        size_t i = next_slice.fetch_add(1, std::memory_order_relaxed);
+                        if (i >= sl.size()) break;
+                        const auto& s = sl[i];
+#ifdef _WIN32
+                        if (!fhandles.empty())
+                        {
+                            size_t done = 0;
+                            while (done < s.len)
+                            {
+                                OVERLAPPED ov{};
+                                uint64_t pos = s.foff + done;
+                                ov.Offset = DWORD(pos & 0xffffffffULL);
+                                ov.OffsetHigh = DWORD(pos >> 32);
+                                DWORD rd = 0;
+                                BOOL ok = ReadFile(fhandles[tid], dst + s.dst_off + done, DWORD(s.len - done), &rd, &ov);
+                                if (!ok || rd == 0) break;
+                                done += rd;
+                            }
+                            continue;
+                        }
+#endif
+                        HipTensorInfo tmp{}; tmp.offset = s.foff; tmp.bytes = s.len;
+                        file.read_raw(tmp, dst + s.dst_off);
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        if (--active_workers == 0) cv_done.notify_one();
+                    }
+                }
+            });
+        }
+
+        struct PoolGuard
+        {
+            std::mutex& mu;
+            std::condition_variable& cv_go;
+            bool& stop_pool;
+            vector<std::thread>& workers;
+#ifdef _WIN32
+            vector<HANDLE>& fhandles;
+#endif
+            ~PoolGuard()
+            {
+                { std::lock_guard<std::mutex> lk(mu); stop_pool = true; }
+                cv_go.notify_all();
+                for (auto& w : workers) if (w.joinable()) w.join();
+#ifdef _WIN32
+                for (auto h : fhandles) CloseHandle(h);
+#endif
+            }
+        } pool_guard{mu, cv_go, stop_pool, workers
+#ifdef _WIN32
+                     , fhandles
+#endif
+        };
+
+        auto run_slices = [&](const vector<Slice>& slices, uint8_t* dst) {
+            if (slices.empty()) return;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                cur_slices = &slices;
+                cur_dst = dst;
+                next_slice.store(0, std::memory_order_relaxed);
+                active_workers = nthr;
+                ++epoch;
+            }
+            cv_go.notify_all();
+            std::unique_lock<std::mutex> lk(mu);
+            cv_done.wait(lk, [&] { return active_workers == 0; });
+        };
+
+        // 1. Direct tasks: stream packed 32MB chunks directly into arena_base[0..direct_bytes).
+        size_t ti = 0;
+        vector<Slice> slices;
+        for (size_t cstart = 0; cstart < direct_bytes; cstart += pin_chunk)
+        {
+            size_t clen = std::min(pin_chunk, direct_bytes - cstart);
+            size_t cend = cstart + clen;
+            slices.clear();
+            while (ti < direct_tasks.size() && direct_tasks[ti].arena_off + direct_tasks[ti].dst_bytes <= cstart) ++ti;
+            for (size_t j = ti; j < direct_tasks.size() && direct_tasks[j].arena_off < cend; ++j)
+            {
+                const auto& t = direct_tasks[j];
+                size_t lo = std::max(t.arena_off, cstart);
+                size_t hi = std::min(t.arena_off + t.dst_bytes, cend);
+                for (size_t pos = lo; pos < hi; pos += max_slice)
+                {
+                    size_t n = std::min(max_slice, hi - pos);
+                    slices.push_back({t.info->offset + (pos - t.arena_off), pos - cstart, n});
+                }
+            }
+            if (pin_used[pin_idx]) hip_check(hipEventSynchronize(pin_ev[pin_idx]));
+            run_slices(slices, static_cast<uint8_t*>(pin_stage[pin_idx]));
+            hip_check(hipMemcpyAsync(arena_base + cstart, pin_stage[pin_idx], clen, hipMemcpyHostToDevice, nullptr));
+            hip_check(hipEventRecord(pin_ev[pin_idx], nullptr));
+            pin_used[pin_idx] = true;
+            pin_idx ^= 1;
+        }
+
+        // 2. Conversion tasks: stage raw bytes through 32MB device scratch and convert in-place into arena.
+        if (!conv_tasks.empty())
+        {
+            auto conv_dev = alloc_bytes(pin_chunk);
+            for (const auto& t : conv_tasks)
+            {
+                size_t src_elem = t.info->type == HipTensorInfo::F32 ? 4 : 2;
+                size_t dst_elem = t.want_bf16 ? 2 : 4;
+                size_t max_elems = pin_chunk / src_elem;
+                for (size_t eoff = 0; eoff < t.count; eoff += max_elems)
+                {
+                    size_t ecnt = std::min(max_elems, t.count - eoff);
+                    size_t rbytes = ecnt * src_elem;
+                    slices.clear();
+                    for (size_t pos = 0; pos < rbytes; pos += max_slice)
+                    {
+                        size_t n = std::min(max_slice, rbytes - pos);
+                        slices.push_back({t.info->offset + eoff * src_elem + pos, pos, n});
+                    }
+                    if (pin_used[pin_idx]) hip_check(hipEventSynchronize(pin_ev[pin_idx]));
+                    run_slices(slices, static_cast<uint8_t*>(pin_stage[pin_idx]));
+                    hip_check(hipMemcpyAsync(conv_dev.get(), pin_stage[pin_idx], rbytes, hipMemcpyHostToDevice, nullptr));
+                    hip_check(hipEventRecord(pin_ev[pin_idx], nullptr));
+                    pin_used[pin_idx] = true;
+                    pin_idx ^= 1;
+                    uint8_t* dst_p = arena_base + t.arena_off + eoff * dst_elem;
+                    int grid = (int(ecnt) - 1) / 256 + 1;
+                    if (t.want_bf16 && t.info->type == HipTensorInfo::F32)
+                        f32_to_bf16<<<grid, 256>>>(static_cast<const float*>(conv_dev.get()), reinterpret_cast<hip_bfloat16*>(dst_p), int(ecnt));
+                    else if (t.want_bf16 && t.info->type == HipTensorInfo::F16)
+                        f16_to_bf16<<<grid, 256>>>(static_cast<const uint16_t*>(conv_dev.get()), reinterpret_cast<hip_bfloat16*>(dst_p), int(ecnt));
+                    else if (!t.want_bf16 && t.info->type == HipTensorInfo::BF16)
+                        bf16_to_f32<<<grid, 256>>>(static_cast<const hip_bfloat16*>(conv_dev.get()), reinterpret_cast<float*>(dst_p), int(ecnt));
+                    else if (!t.want_bf16 && t.info->type == HipTensorInfo::F16)
+                        f16_to_f32<<<grid, 256>>>(static_cast<const uint16_t*>(conv_dev.get()), reinterpret_cast<float*>(dst_p), int(ecnt));
+                    else
+                        throw std::runtime_error("unsupported weight conversion in bulk_upload_weights");
+                    hip_check(hipGetLastError());
+                }
+            }
+            hip_check(hipStreamSynchronize(nullptr));
+        }
+        else
+        {
+            for (int i = 0; i < 2; ++i)
+                if (pin_used[i]) hip_check(hipEventSynchronize(pin_ev[i]));
+        }
+
+        // Populate out_map with aliasing shared_ptrs into weight_arena.
+        vector<size_t> main_off(specs.size(), 0), scale_off(specs.size(), 0);
+        for (const auto& t : direct_tasks) (t.is_scale ? scale_off : main_off)[t.spec_idx] = t.arena_off;
+        for (const auto& t : conv_tasks) (t.is_scale ? scale_off : main_off)[t.spec_idx] = t.arena_off;
+        for (int idx = 0; idx < int(specs.size()); ++idx)
+        {
+            const auto& sp = specs[idx];
+            Tensor out;
+            out.w = sp.w;
+            out.h = sp.h;
+            out.bf16 = !sp.is_i8 && sp.want_bf16;
+            out.i8 = sp.is_i8;
+            out.convrot_groupsize = sp.convrot_gs;
+            out.data = std::shared_ptr<void>(weight_arena, arena_base + main_off[idx]);
+            if (sp.is_i8)
+            {
+                out.scale = std::shared_ptr<void>(weight_arena, arena_base + scale_off[idx]);
+                out.scale_count = int(sp.scale_info->elements);
+            }
+            out_map.emplace(sp.key, std::move(out));
+        }
     }
 
     Tensor upload_tensor(const HipSafeTensors& file, const HipTensorInfo& info, int w, int h, bool want_bf16)
@@ -1256,6 +1794,35 @@ protected:
         return y;
     }
 
+    void rms_adaln_qkv_norm_rope_bf16(const Tensor& x, const Tensor& norm_w, const Tensor& mod, int mod_offset,
+                                      const Tensor& w_qkv, const Tensor& qw, const Tensor& kw, const Tensor& pe,
+                                      Tensor& qn, Tensor& kn, Tensor& v)
+    {
+        qn = alloc(x.w, x.h, true);
+        kn = alloc(x.w, x.h, true);
+        v = alloc(x.w, x.h, true);
+        if (w_qkv.i8)
+        {
+            ensure_i8_scratch(x.h, w_qkv.w, w_qkv.h);
+            rms_adaln_convrot256_quant_bf16_k<<<x.h, 256>>>(
+                x.bptr(), norm_w.bptr(), mod.bptr(), mod_offset,
+                static_cast<int8_t*>(i8_ws), row_scale_ws, w_qkv.w);
+            hip_check(hipGetLastError());
+            run_i8_gemm(x.h, w_qkv.w, w_qkv.h, w_qkv.i8ptr());
+            dequant_qkv_norm_rope_v_bf16_k<<<dim3(x.h, x.w / 128), 64>>>(
+                static_cast<const int32_t*>(i32_ws), row_scale_ws, w_qkv.sptr(), w_qkv.scale_count,
+                qw.bptr(), kw.bptr(), pe.empty() ? nullptr : pe.ptr(),
+                qn.bptr(), kn.bptr(), v.bptr(), x.w, pe.empty() ? 1 : pe.h);
+            hip_check(hipGetLastError());
+            return;
+        }
+        auto qkv = rms_adaln_project_bf16(x, norm_w, mod, mod_offset, w_qkv);
+        qkv_norm_rope_v_bf16_k<<<dim3(x.h, x.w / 128), 64>>>(
+            qkv.bptr(), qw.bptr(), kw.bptr(), pe.empty() ? nullptr : pe.ptr(),
+            qn.bptr(), kn.bptr(), v.bptr(), x.w, pe.empty() ? 1 : pe.h);
+        hip_check(hipGetLastError());
+    }
+
     Tensor rms_adaln_project_bf16(const Tensor& x, const Tensor& norm_w, const Tensor& mod, int mod_offset, const Tensor& w)
     {
         if (w.i8)
@@ -1301,9 +1868,35 @@ protected:
             return;
         }
         int half = up_gate.w / 2;
-        auto act = point(Situ, point(Slice, up_gate, up_gate, up_gate, half, up_gate.h, 0),
-                         point(Slice, up_gate, up_gate, up_gate, half, up_gate.h, half), {}, half, up_gate.h);
+        auto act = alloc(half, up_gate.h, true);
+        int count = area(half, up_gate.h);
+        situ_split_bf16_k<<<(count - 1) / 256 + 1, 256>>>(up_gate.bptr(), act.bptr(), half, count);
+        hip_check(hipGetLastError());
         project_residual_bf16(x_res, act, w, mod, mod_offset);
+    }
+
+    // Fused MOSS FFN block: RMSNorm+AdaLN -> up_gate -> SiTU -> down + gated residual.
+    // When both weights are INT8, skips materializing the 68MB BF16 up_gate intermediate completely!
+    void rms_adaln_situ_ffn_residual_bf16(Tensor& x_res, const Tensor& norm_w, const Tensor& mod,
+                                          int norm_mod_off, const Tensor& w_up, const Tensor& w_down, int res_mod_off)
+    {
+        if (w_up.i8 && w_down.i8)
+        {
+            ensure_i8_scratch(x_res.h, std::max(w_up.w, w_down.w), std::max(w_up.h, w_down.h));
+            rms_adaln_convrot256_quant_bf16_k<<<x_res.h, 256>>>(
+                x_res.bptr(), norm_w.bptr(), mod.bptr(), norm_mod_off,
+                static_cast<int8_t*>(i8_ws), row_scale_ws, w_up.w);
+            hip_check(hipGetLastError());
+            run_i8_gemm(x_res.h, w_up.w, w_up.h, w_up.i8ptr());
+            dequant_situ_convrot256_quant_k<<<x_res.h, 256>>>(
+                static_cast<const int32_t*>(i32_ws), row_scale_ws, w_up.sptr(), w_up.scale_count,
+                static_cast<int8_t*>(i8_ws), row_scale_ws, w_down.w);
+            hip_check(hipGetLastError());
+            project_int8_residual_from_scratch(x_res.h, w_down, x_res, mod, res_mod_off);
+            return;
+        }
+        auto up = rms_adaln_project_bf16(x_res, norm_w, mod, norm_mod_off, w_up);
+        situ_project_residual_bf16(x_res, up, w_down, mod, res_mod_off);
     }
 
     Tensor norm_modulate_bf16(const Tensor& x, const Tensor& norm_w, const Tensor& mod, int mod_offset)

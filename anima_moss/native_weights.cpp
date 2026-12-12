@@ -5,12 +5,12 @@
 #include <fstream>
 
 namespace native {
-Weights::Weights(const std::string& path)
+Weights::Weights(const std::string& path) : file_path(path)
 {
-    const auto file_size = std::filesystem::file_size(std::filesystem::u8path(path));
+    file_size = static_cast<int64_t>(std::filesystem::file_size(std::filesystem::u8path(path)));
     std::ifstream file(std::filesystem::u8path(path), std::ios::binary);
     uint64_t len = 0;
-    TORCH_CHECK(file.read(reinterpret_cast<char*>(&len), 8) && len > 0 && len <= 100000000 && len <= file_size - 8,
+    TORCH_CHECK(file.read(reinterpret_cast<char*>(&len), 8) && len > 0 && len <= 100000000 && len <= uint64_t(file_size) - 8,
                 "Invalid safetensors header: ", path);
     std::string header(len, '\0');
     TORCH_CHECK(file.read(header.data(), len), "Cannot read header: ", path);
@@ -28,7 +28,7 @@ Weights::Weights(const std::string& path)
         auto offsets = obj["data_offsets"].get_array().value();
         TORCH_CHECK(offsets.size() == 2, "Invalid tensor offsets: ", key);
         uint64_t start = offsets.at(0).get_uint64().value(), end = offsets.at(1).get_uint64().value();
-        TORCH_CHECK(start <= end && end <= file_size - len - 8, "Tensor outside file: ", key);
+        TORCH_CHECK(start <= end && end <= uint64_t(file_size) - len - 8, "Tensor outside file: ", key);
         Entry entry{{}, type->second, int64_t(8 + len + start), int64_t(end - start)};
         int64_t bytes = c10::elementSize(entry.dtype);
         auto shape = obj["shape"].get_array().value();
@@ -40,15 +40,25 @@ Weights::Weights(const std::string& path)
         }
         TORCH_CHECK(bytes == entry.bytes && entries.emplace(key, entry).second, "Invalid tensor: ", key);
     }
-    // Private mapping; narrow/view tensors retain storage even after this index goes out of scope.
-    mapping = at::from_file(path, false, static_cast<int64_t>(file_size), at::TensorOptions().dtype(at::kByte));
+}
+
+void Weights::ensure_mapped() const
+{
+    if (!mapping.defined())
+        mapping = at::from_file(file_path, false, file_size, at::TensorOptions().dtype(at::kByte));
+}
+
+const Weights::Entry& Weights::info(const std::string& name) const
+{
+    auto it = entries.find(name);
+    TORCH_CHECK(it != entries.end(), "Missing tensor: ", name);
+    return it->second;
 }
 
 at::Tensor Weights::get(const std::string& name) const
 {
-    auto it = entries.find(name);
-    TORCH_CHECK(it != entries.end(), "Missing tensor: ", name);
-    const auto& e = it->second;
+    ensure_mapped();
+    const auto& e = info(name);
     auto bytes = mapping.narrow(0, e.start, e.bytes);
     if (e.start % c10::elementSize(e.dtype))
         bytes = bytes.clone();

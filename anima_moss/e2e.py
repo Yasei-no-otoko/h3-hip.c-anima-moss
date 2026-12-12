@@ -2,6 +2,7 @@
 import argparse
 import gc
 import hashlib
+import importlib.metadata
 import json
 import subprocess
 import sys
@@ -156,6 +157,7 @@ def main():
     p.add_argument("--backend", choices=("vulkan", "hip", "native"), default="vulkan")
     p.add_argument("--precision", choices=("fp32", "bf16x2", "bf16", "auto"), default="fp32", help="standalone projection precision")
     p.add_argument("--stock-dtype", choices=("fp32", "auto"), default="fp32", help="official ComfyUI denoiser/VAE dtype")
+    p.add_argument("--dynamic-vram", action="store_true", help="enable comfy-aimdo DynamicVRAM on stock ComfyUI")
     for arg in ("weights", "encoder", "vae", "stock", "exe", "out"):
         p.add_argument(f"--{arg}", type=Path, required=True)
     p.add_argument("--size", type=int, default=512)
@@ -173,9 +175,31 @@ def main():
     import comfy.cli_args
     comfy.cli_args.args.disable_xformers = True
     comfy.cli_args.args.use_pytorch_cross_attention = True
+    aimdo_enabled = False
+    if args.dynamic_vram:
+        import comfy_aimdo.control
+        comfy.cli_args.args.enable_dynamic_vram = True
+        comfy.cli_args.args.reserve_vram = 8.0
+        comfy.cli_args.args.disable_async_offload = True
+        comfy_aimdo.control.init(simple_vram_headroom=int(8 * 1024 ** 3), nvml_pressure=True)
     import comfy.model_management
     if not Path(comfy.model_management.__file__).resolve().is_relative_to(stock):
         raise RuntimeError("incorrect reference checkout")
+    if args.dynamic_vram:
+        import comfy.memory_management
+        import comfy.model_patcher
+        try:
+            aimdo_enabled = bool(comfy_aimdo.control.init_devices(
+                (d.index, int(comfy.cli_args.args.vram_headroom * 1024 ** 3))
+                for d in comfy.model_management.get_all_torch_devices()
+            ))
+        except TypeError:
+            aimdo_enabled = bool(comfy_aimdo.control.init_devices(
+                d.index for d in comfy.model_management.get_all_torch_devices()
+            ))
+        if aimdo_enabled:
+            comfy.model_patcher.CoreModelPatcher = comfy.model_patcher.ModelPatcherDynamic
+            comfy.memory_management.aimdo_enabled = True
     torch.set_grad_enabled(False)
     args.out.mkdir(exist_ok=True, parents=True)
     results = {}
@@ -210,11 +234,25 @@ def main():
     diff = native_rgb.astype(np.float64) - reference_rgb
     rmse = float(np.sqrt(np.mean(diff**2)))
     passed = rel <= 1e-3 and rmse <= 1.0
+    def pkg_ver(name):
+        try:
+            return importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            return None
+
+    comfy_ver = None
+    try:
+        import comfyui_version
+        comfy_ver = comfyui_version.__version__
+    except ImportError:
+        pass
     report = dict(model=args.model, prompt=args.prompt, negative_prompt="", seed=args.seed, size=args.size,
                   steps=args.steps, sampler="euler", scheduler="sgm_uniform", cfg=args.cfg, weights=args.weights.name,
                   encoder=args.encoder.name, vae=args.vae.name,
                   denoiser_dtype=args.precision if args.backend == "native" else "fp32", torch=torch.__version__,
                   comfy=subprocess.check_output(["git", "-C", stock, "rev-parse", "HEAD"], text=True).strip(),
+                  comfy_version=comfy_ver, comfy_kitchen=pkg_ver("comfy-kitchen"),
+                  comfy_aimdo=pkg_ver("comfy-aimdo"), aimdo_enabled=aimdo_enabled,
                   device=torch.cuda.get_device_name(), stock=stock_stats, **{args.backend: native_stats},
                   speedup=stock_stats["prompt_to_png_seconds"] / native_stats["prompt_to_png_seconds"],
                   latent_relative_rmse=rel, rgb8_rmse=rmse, rgb8_max_abs=int(np.abs(diff).max()), passed=passed)

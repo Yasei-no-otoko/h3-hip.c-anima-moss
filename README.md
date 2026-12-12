@@ -11,17 +11,30 @@ Fork of [alexhegit/h3-hip.c](https://github.com/alexhegit/h3-hip.c) adding stand
 - **ComfyUI 準拠 `auto` / BF16 モード（変換ロス撤廃）**: デノイザー全演算をネイティブ BF16 で一貫実行し、Anima アダプター（BF16）、Anima Wan VAE（BF16）、MOSS Flux2 VAE（FP16）、ピン留めダブルバッファ H2D 転送、GPU バッファプールを組み込んでいます。
 - **ビルド済み Windows x64 (`gfx1151` / ROCm 10.3) バイナリ**: [Releases](https://github.com/Yasei-no-otoko/h3-hip.c-anima-moss/releases) からダウンロードできます。詳細なビルド・実行手順は [`anima_moss/README.md`](./anima_moss/README.md) を参照してください。
 
-### Radeon 8060S (`gfx1151`) 実測比較（ROCm 10.3 / PyTorch 2.17 / 公式 ComfyUI `5f0c464`）
+### Radeon 8060S (`gfx1151`) 実測比較（ROCm 10.3 / PyTorch 2.17 / 公式 ComfyUI `v0.48.0` + `comfy-kitchen 0.2.43` + `comfy-aimdo 0.6.2`）
+
+単一ステップデノイザー（`compare.py`、ウォーム3回中央値）:
+
+| モデル | 重み / dtype | HIP 冷間 | HIP ウォーム | 公式 ComfyUI | 速度比 | 相対 RMSE |
+|---|---|---:|---:|---:|---:|---:|
+| **Anima** | BF16 | **1.19 s** | **284.3 ms** | 693.9 ms | **2.44×** | `6.34e-3` |
+| **MOSS (INT8)** | INT8_ConvRot 直接 (`bf16`) | **1.61 s** | **397.8 ms** | 887.4 ms | **2.23×** | `1.36e-1` |
+| **Anima** | FP32 | **2.63 s** | **780.0 ms** | 1008.7 ms | **1.29×** | `2.39e-6` |
+| **MOSS** | Dense FP32 | **5.94 s** | **1776.7 ms** | 6862.3 ms | **3.86×** | `1.73e-5` |
 
 512×512・12ステップ・seed 42・プロンプト→PNG 全工程（モデル読込〜PNG保存含む、順次実行）:
 
-| モデル | 比較条件 | 公式 ComfyUI | ネイティブ壁時計 | ネイティブ内部 `total_s` | 速度比（壁時計 / 内部） | RGB8 RMSE |
-|---|---|---:|---:|---:|---:|---:|
-| **Anima** | `auto` (BF16) vs 公式 `auto` | 12.33 s | 13.97 s | **12.37 s** | 0.88× / **1.00×** | 4.704 |
-| **MOSS (INT8)** | `auto` INT8_ConvRot 直接 vs 公式 `auto` | 30.60 s | **27.79 s** | **25.81 s** | **1.10× / 1.19×** | 2.321 |
-| **MOSS (BF16)** | `auto` dense BF16 vs 公式 `auto` | 35.48 s | **32.42 s** | **30.28 s** | **1.09× / 1.17×** | 1.932 |
-| **Anima** | `bf16x2` vs 公式 FP32 | 34.94 s | **27.72 s** | **25.82 s** | **1.26× / 1.35×** | 0.842 |
-| **MOSS** | `bf16x2` vs 公式 FP32 | 288.41 s | **67.38 s** | **64.84 s** | **4.28× / 4.45×** | 0.264 |
+| モデル | 比較条件 | `aimdo` (`--dynamic-vram`) | 公式 ComfyUI | ネイティブ壁時計 | ネイティブ内部 `total_s` | 速度比（壁時計 / 内部） | RGB8 RMSE |
+|---|---|---|---:|---:|---:|---:|---:|
+| **Anima** | `auto` (BF16) vs 公式 `auto` | 有効 (`0.6.2`) | 10.41 s | **9.36 s** | **7.63 s** | **1.11× / 1.36×** | 4.756 |
+| **MOSS (INT8)** | `auto` INT8_ConvRot 直接 vs 公式 `auto` | 有効 (`0.6.2`) | 20.08 s | **16.95 s** | **14.47 s** | **1.18× / 1.39×** | 2.216 |
+| **MOSS (BF16)** | `auto` dense BF16 vs 公式 `auto` | 有効 (`0.6.2`) | 22.26 s | **19.56 s** | **16.05 s** | **1.14× / 1.39×** | 3.155 |
+| **Anima** | `bf16x2` vs 公式 FP32 | 有効 (`0.6.2`) | 36.89 s | **21.78 s** | **19.39 s** | **1.69× / 1.90×** | 0.843 |
+| **MOSS** | `bf16x2` vs 公式 FP32 | 有効 (`0.6.2`) | 200.50 s | **48.48 s** | **44.54 s** | **4.14× / 4.50×** | **0.142** (max 1) |
+| **Anima** | `auto` (BF16) vs 公式 `auto` | 無効 | 12.36 s | **9.37 s** | **7.71 s** | **1.32× / 1.60×** | 4.756 |
+| **MOSS (INT8)** | `auto` INT8_ConvRot 直接 vs 公式 `auto` | 無効 | 32.14 s | **16.57 s** | **14.67 s** | **1.94× / 2.19×** | 2.216 |
+
+1 アリーナ 16 スレッド並列 `ReadFile` ロード・`hipblasLt` アルゴリズムキャッシュ・バイナリトークナイザーキャッシュ・テキストエンコーダのゼロコピー層ストリーミング＋W8A32 直接投影＋融合 Gated DeltaNet HIP カーネル・wave32 `__shfl_xor` FWHT-256 融合カーネル・並列 VAE ロードにより、**`comfy-aimdo 0.6.2`（DynamicVRAM）有効の最新 ComfyUI `v0.48.0` に対しても全条件で壁時計・内部時間とも上回りました**。詳細は [`anima_moss/README.md`](./anima_moss/README.md) を参照してください。
 
 ---
 

@@ -86,10 +86,11 @@ inversion, video, references, masks and LoRAs are outside the tested scope.
 
 With the clean `$stock` checkout described below (use `--precision auto --stock-dtype auto`
 for direct native BF16 / INT8 ConvRot comparison, or `--precision fp32|bf16x2 --stock-dtype fp32`
-for the strict FP32 parity baseline):
+for the strict FP32 parity baseline; add `--dynamic-vram` to enable `comfy-aimdo`
+DynamicVRAM on stock ComfyUI matching `run_comfyui_rocm_latest_py313.bat`):
 
 ```powershell
-$common = @('--backend', 'native', '--precision', 'auto', '--stock-dtype', 'auto', '--stock', $stock, '--exe', $exe, '--out', '.\e2e-native')
+$common = @('--backend', 'native', '--precision', 'auto', '--stock-dtype', 'auto', '--dynamic-vram', '--stock', $stock, '--exe', $exe, '--out', '.\e2e-native')
 python "$src\e2e.py" anima @common --weights $anima --encoder $aenc --vae $avae
 python "$src\e2e.py" moss @common --weights $moss_i8 --encoder $menc --vae $mvae
 ```
@@ -104,7 +105,61 @@ the latent or RGB error exceeds the parity threshold; in that case it exits
 nonzero. Run comparisons sequentially on the same GPU. Model loads and PNG
 saving are included; the native wall time also includes process startup.
 
-#### ROCm 10.3 (Python 3.13.17, PyTorch `2.17.0a0+rocm10.3.0a20261203`, HIP `7.18.26482`)
+#### ROCm 10.3 vs ComfyUI `v0.48.0` + `comfy-kitchen 0.2.43` + `comfy-aimdo 0.6.2`
+
+Measured sequentially on Radeon 8060S (`gfx1151`), Windows, Python `3.13.17`,
+PyTorch `2.17.0a0+rocm10.3.0a20261203`, HIP `7.18.26482`, clean ComfyUI
+`v0.48.0` (`96489a7`), `comfy-kitchen 0.2.43` (HIP backend + INT8 attention
+enabled), `comfy-aimdo 0.6.2`, with the prompt above, 512 x 512, seed 42, 12
+steps, one run per configuration, without conda/miniforge on `PATH`.
+The standalone binary includes 1-arena 16-thread parallel `ReadFile` weight
+upload, persistent `hipblasLt` algorithm caching, binary tokenizer caching
+with single-pass pos/neg tokenization, double-buffered zero-copy layer
+streaming with direct W8A32 text-encoder projections and a fused Gated
+DeltaNet HIP kernel, wave32 `__shfl_xor` Radix-4 FWHT-256 with fused
+`dequant+SiTU+FWHT` / `dequant+QKV-norm+RoPE+V`, and parallel 1-arena VAE
+decoder loading.
+
+Single-step denoiser (`compare.py`, median of 3 warm steps):
+
+| Model | Weights / dtype | Latent H x W / tokens | HIP cold (s) | HIP warm (ms) | Stock warm (ms) | Warm speedup | Relative RMSE |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Anima | BF16 (`--dtype bf16`) | 64 x 64 / 512 | 1.19 | 284.3 | 693.9 | 2.44x | 6.34e-3 |
+| MOSS | INT8 ConvRot direct (`--dtype bf16`) | 32 x 32 / 28 | 1.61 | 397.8 | 887.4 | 2.23x | 1.36e-1 |
+| Anima | FP32 | 64 x 64 / 512 | 2.63 | 780.0 | 1008.7 | 1.29x | 2.39e-6 |
+| MOSS | Dense FP32 | 32 x 32 / 28 | 5.94 | 1776.7 | 6862.3 | 3.86x | 1.73e-5 |
+
+Full prompt-to-PNG E2E (`e2e.py`):
+
+| Model | Comparison | `aimdo` (`--dynamic-vram`) | Stock (s) | Native wall (s) | Native internal (s) | Stock / wall | Stock / internal | Native stages (cond / sample / decode) | Latent relative RMSE | RGB8 RMSE (max) |
+|---|---|---|---:|---:|---:|---:|---:|---|---:|---:|
+| Anima | `auto` vs stock `auto` (BF16) | On (`0.6.2`) | 10.41 | 9.36 | 7.63 | 1.11x | 1.36x | 1.52 / 5.15 / 0.96 s | 0.033228 | 4.756 (176) |
+| MOSS | `auto` INT8 ConvRot direct vs stock `auto` | On (`0.6.2`) | 20.08 | 16.95 | 14.47 | 1.18x | 1.39x | 2.04 / 11.18 / 1.25 s | 0.111693 | 2.216 (33) |
+| MOSS | `auto` dense BF16 vs stock `auto` | On (`0.6.2`) | 22.26 | 19.56 | 16.05 | 1.14x | 1.39x | 2.08 / 12.80 / 1.18 s | 0.107808 | 3.155 (63) |
+| Anima | `bf16x2` vs stock FP32 | On (`0.6.2`) | 36.89 | 21.78 | 19.39 | 1.69x | 1.90x | 1.34 / 16.61 / 1.44 s | 0.003855 | 0.843 (38) |
+| MOSS | `bf16x2` vs stock FP32 | On (`0.6.2`) | 200.50 | 48.48 | 44.54 | 4.14x | 4.50x | 2.16 / 38.12 / 4.26 s | 0.002393 | 0.142 (1) |
+| Anima | `auto` vs stock `auto` (BF16) | Off | 12.36 | 9.37 | 7.71 | 1.32x | 1.60x | 1.53 / 5.22 / 0.96 s | 0.033228 | 4.756 (176) |
+| MOSS | `auto` INT8 ConvRot direct vs stock `auto` | Off | 32.14 | 16.57 | 14.67 | 1.94x | 2.19x | 2.03 / 11.60 / 1.05 s | 0.111693 | 2.216 (33) |
+
+Stage breakdown of stock ComfyUI `v0.48.0` + `comfy-kitchen 0.2.43` + `comfy-aimdo 0.6.2`
+(`--dynamic-vram`, warm OS page cache, excluding PNG save) vs optimized native internal stages:
+
+| Model | Stock `cond` (s) | Stock `sample` (s) | Stock `vae` (s) | Stock `total` (s) | Native internal (cond / sample / decode) |
+|---|---:|---:|---:|---:|---|
+| Anima `auto` (BF16) | 1.86 | 6.86 | 1.09 | 9.81 | 7.63 s (1.52 / 5.15 / 0.96 s) |
+| MOSS `auto` INT8 ConvRot | 4.96 | 13.16 | 0.98 | 19.10 | 14.47 s (2.04 / 11.18 / 1.25 s) |
+| MOSS `auto` dense BF16 | 6.14 | 14.70 | 1.08 | 21.92 | 16.05 s (2.08 / 12.80 / 1.18 s) |
+
+With these optimizations, the standalone binary beats official ComfyUI `v0.48.0`
++ `comfy-kitchen 0.2.43` + `comfy-aimdo 0.6.2` (`--dynamic-vram`) end-to-end on
+wall-clock time across every tested configuration — **1.11x–1.18x** wall-clock
+(**1.36x–1.39x** internal) in `auto` mode, **1.69x / 4.14x** on FP32-baseline
+`bf16x2` (with RGB8 RMSE `0.843` for Anima and `0.142`, max diff `1`, for MOSS),
+and **1.32x / 1.94x** with DynamicVRAM disabled. Positive/negative conditioning
+relative RMSE improved to `9.93e-5 / 1.25e-4` (MOSS `auto`) and
+`3.23e-6 / 5.23e-6` (MOSS `bf16x2`).
+
+#### Earlier ROCm 10.3 vs ComfyUI `5f0c464` (without `--dynamic-vram`, `comfy-kitchen 0.2.42`, `comfy-aimdo 0.6.0`)
 
 Measured sequentially on Radeon 8060S (`gfx1151`), Windows, clean ComfyUI
 `5f0c464`, with the prompt above, 512 x 512, seed 42, 12 steps, one run per

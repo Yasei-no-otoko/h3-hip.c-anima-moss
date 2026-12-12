@@ -1,14 +1,18 @@
 #include "native_pipeline.h"
 #include "native_weights.h"
+#include "text_encode_hip.h"
 #include <ATen/ATen.h>
 #include <algorithm>
 #include <cmath>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace native {
 namespace {
 using at::Tensor;
+
+static size_t align256(size_t v) { return (v + 255) & ~size_t(255); }
 
 Tensor attention(const Tensor& q, const Tensor& k, const Tensor& v)
 {
@@ -39,20 +43,34 @@ Tensor upsample(const Tensor& x)
 
 class Decoder {
     Weights weights;
+    hip_te::MappedBuffer arena;
+    std::unordered_map<std::string, std::pair<size_t, const Weights::Entry*>> slots;
     at::ScalarType dtype;
+
+    Tensor raw_gpu(const std::string& key) const
+    {
+        auto it = slots.find(key);
+        TORCH_CHECK(it != slots.end(), "Missing VAE weight: ", key);
+        const auto& [off, e] = it->second;
+        uint8_t* ptr = static_cast<uint8_t*>(arena.dev) + off;
+        return at::from_blob(ptr, e->shape, at::TensorOptions().device(at::kCUDA).dtype(e->dtype));
+    }
 
     Tensor parameter(const std::string& key) const
     {
-        return weights.get(key).to(at::kCUDA, dtype);
+        auto t = raw_gpu(key);
+        return t.scalar_type() == dtype ? t : t.to(dtype);
     }
 
     Tensor conv(const Tensor& x, const std::string& key) const
     {
-        auto w = weights.get(key + ".weight");
+        auto w = raw_gpu(key + ".weight");
         // On frame zero a Wan causal convolution sees only its last temporal tap.
         if (w.dim() == 5)
             w = w.select(2, w.size(2) - 1).contiguous();
-        return at::conv2d(x, w.to(at::kCUDA, dtype), parameter(key + ".bias"),
+        if (w.scalar_type() != dtype)
+            w = w.to(dtype);
+        return at::conv2d(x, w, parameter(key + ".bias"),
                           {1, 1}, {w.size(2) / 2, w.size(3) / 2});
     }
 
@@ -83,7 +101,37 @@ class Decoder {
     }
 
 public:
-    Decoder(const std::string& path, at::ScalarType compute_dtype) : weights(path), dtype(compute_dtype) {}
+    Decoder(const std::string& path, at::ScalarType compute_dtype) : weights(path), dtype(compute_dtype)
+    {
+        std::vector<std::pair<std::string, const Weights::Entry*>> items;
+        items.reserve(weights.all().size());
+        for (const auto& [k, e] : weights.all()) {
+            // Only load decoder / bn / conv2 weights (skip encoder.* to cut I/O roughly in half!).
+            if (k.compare(0, 8, "encoder.") == 0 || k.compare(0, 6, "conv1.") == 0 ||
+                k.compare(0, 11, "quant_conv.") == 0)
+                continue;
+            if (e.dtype == at::kFloat || e.dtype == at::kHalf || e.dtype == at::kBFloat16)
+                items.emplace_back(k, &e);
+        }
+        std::sort(items.begin(), items.end(),
+                  [](const auto& a, const auto& b) { return a.second->start < b.second->start; });
+        size_t total = 0;
+        std::vector<hip_te::Slice> slices;
+        slices.reserve(items.size());
+        for (const auto& [k, e] : items) {
+            slots.emplace(k, std::make_pair(total, e));
+            if (e->bytes > 0)
+                slices.push_back({uint64_t(e->start), total, size_t(e->bytes)});
+            total = align256(total + size_t(e->bytes));
+        }
+        if (total > 0) {
+            hip_te::FileReaderPool reader(path, 16);
+            arena.alloc_device(total);
+            hip_te::upload_slices_to_device(reader, slices, total, arena.dev, nullptr);
+        }
+    }
+
+    ~Decoder() { hip_te::sync_stream(nullptr); }
 
     Tensor wan(Tensor z) const
     {
@@ -114,7 +162,7 @@ public:
     {
         // Flux2 process_out is identity. Undo the VAE's BN on (c, patch_y, patch_x)
         // packed channels before unpacking the 2x2 patches for the post-quant conv.
-        auto stddev = weights.get("bn.running_var").to(at::kCUDA, at::kFloat).add_(1e-4).sqrt_().to(dtype).view({1, 128, 1, 1});
+        auto stddev = raw_gpu("bn.running_var").to(at::kFloat).add_(1e-4).sqrt_().to(dtype).view({1, 128, 1, 1});
         z = z * stddev + parameter("bn.running_mean").view({1, 128, 1, 1});
         auto x = conv(conv(at::pixel_shuffle(z, 2), "decoder.post_quant_conv"), "decoder.conv_in");
         x = flux_block(x, "decoder.mid.block_1");

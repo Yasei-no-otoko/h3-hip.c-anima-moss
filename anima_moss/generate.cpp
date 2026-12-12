@@ -102,8 +102,7 @@ int generate(int argc, char** argv)
         last = now;
     };
     std::vector<int> qwen_ids[2], t5_ids[2];
-    for (int j = 0; j < 2; ++j)
-        tokenize(kind, argv[6], j == 0 ? prompt : "", qwen_ids[j], t5_ids[j]);
+    tokenize_pair(kind, argv[6], prompt, "", qwen_ids, t5_ids);
     std::vector<float> ctx[2];
     int tokens[2] = {};
     encode(kind, argv[4], argv[3], qwen_ids, t5_ids, ctx, tokens, auto_dtype);

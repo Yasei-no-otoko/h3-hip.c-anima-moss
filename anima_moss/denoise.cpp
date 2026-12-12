@@ -387,8 +387,76 @@ public:
             block_count = std::max(block_count, i + 1);
         }
         check(block_count > 0, "missing denoiser blocks");
+#ifdef ANIMA_MOSS_HIP
+        preload_weights(anima);
+#endif
     }
 #ifdef ANIMA_MOSS_HIP
+    void preload_weights(bool anima)
+    {
+        auto starts = [](const string& s, const char* p) { return s.compare(0, std::strlen(p), p) == 0; };
+        auto ends = [](const string& s, const char* suf) {
+            size_t n = std::strlen(suf);
+            return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
+        };
+        vector<BulkSpec> specs;
+        specs.reserve(file.tensors.size());
+        for (const auto& entry : file.tensors)
+        {
+            const string& full = entry.first;
+            if (full.compare(0, prefix.size(), prefix) != 0) continue;
+            string key = full.substr(prefix.size());
+            if (ends(key, ".comfy_quant") || ends(key, ".weight_scale") || ends(key, ".input_scale") ||
+                entry.second.type == HipTensorInfo::U8) continue;
+            bool keep = anima
+                ? (starts(key, "blocks.") || starts(key, "x_embedder.") || starts(key, "t_embedder.") ||
+                   starts(key, "t_embedding_norm.") || starts(key, "final_layer."))
+                : (starts(key, "layers.") || starts(key, "text_embedder.") || starts(key, "video_embedder.") ||
+                   starts(key, "time_embedding.") || starts(key, "shared_block_modulation.") ||
+                   starts(key, "video_head_modulation.") || starts(key, "final_norm_video.") ||
+                   starts(key, "final_linear_video."));
+            if (!keep) continue;
+            const auto& info = entry.second;
+            const auto& dims = info.shape;
+            if (dims.size() != 1 && dims.size() != 2) continue;
+
+            BulkSpec sp;
+            sp.key = key;
+            sp.info = &info;
+            sp.w = dims.back();
+            sp.h = dims.size() == 1 ? 1 : dims.front();
+            if (info.type == HipTensorInfo::I8)
+            {
+                check(ends(key, ".weight") && dims.size() == 2, "unexpected INT8 tensor key: " + key);
+                string base = prefix + key.substr(0, key.size() - 7);
+                int gs = file.parse_convrot_groupsize(base + ".comfy_quant");
+                check(sp.w % gs == 0 && sp.w <= 8192 && sp.h % 4 == 0, "unsupported INT8 ConvRot dimensions: " + base);
+                auto sc_it = file.tensors.find(base + ".weight_scale");
+                check(sc_it != file.tensors.end() && (sc_it->second.elements == 1 || sc_it->second.elements == uint64_t(sp.h)),
+                      "invalid INT8 weight_scale: " + base);
+                sp.is_i8 = true;
+                sp.convrot_gs = gs;
+                sp.scale_info = &sc_it->second;
+            }
+            else if (projection_mode == 2)
+            {
+                sp.want_bf16 = true;
+            }
+            else if (projection_mode == 1)
+            {
+                bool small_rows = key.find("adaln_modulation") != string::npos ||
+                                  starts(key, "t_embedder.") || starts(key, "time_embedding.") ||
+                                  starts(key, "shared_block_modulation.") || starts(key, "video_head_modulation.") ||
+                                  starts(key, "text_embedder.") ||
+                                  key.find("cross_attn.k_proj") != string::npos ||
+                                  key.find("cross_attn.v_proj") != string::npos;
+                sp.want_bf16 = !small_rows && dims.size() == 2 && info.type == HipTensorInfo::BF16 &&
+                               dims[1] % 32 == 0 && dims[1] >= 512 && dims[0] >= 512;
+            }
+            specs.push_back(std::move(sp));
+        }
+        bulk_upload_weights(file, specs, weights);
+    }
     ~Model() { (void)hipStreamSynchronize(nullptr); }
 #endif
     bool has(const string& key) const
@@ -545,14 +613,14 @@ public:
             if (x.bf16 && has(p + "qkv.weight") && !has(p + "qkv.bias") && !has(p + "o.bias") &&
                 !has(p + "ffn_up_gate.bias") && !has(p + "ffn_down.bias"))
             {
-                auto qkv = rms_adaln_project_bf16(x, weight(b + "norm1.weight"), mod, 0, weight(p + "qkv.weight", x.h));
-                auto qn = qk_norm_rope_bf16(qkv, 0, x.w, weight(b + "q_norm.weight"), pe);
-                auto kn = qk_norm_rope_bf16(qkv, x.w, x.w, weight(b + "k_norm.weight"), pe);
-                auto v = slice(qkv, 2 * x.w, x.w, x.h);
+                Tensor qn, kn, v;
+                rms_adaln_qkv_norm_rope_bf16(x, weight(b + "norm1.weight"), mod, 0, weight(p + "qkv.weight", x.h),
+                                             weight(b + "q_norm.weight"), weight(b + "k_norm.weight"), pe, qn, kn, v);
                 auto a = attend(qn, kn, v);
                 project_residual_bf16(x, a, weight(p + "o.weight", x.h), mod, 2 * x.w);
-                auto up = rms_adaln_project_bf16(x, weight(b + "norm2.weight"), mod, 3 * x.w, weight(p + "ffn_up_gate.weight", x.h));
-                situ_project_residual_bf16(x, up, weight(p + "ffn_down.weight", x.h), mod, 5 * x.w);
+                rms_adaln_situ_ffn_residual_bf16(x, weight(b + "norm2.weight"), mod, 3 * x.w,
+                                                 weight(p + "ffn_up_gate.weight", x.h),
+                                                 weight(p + "ffn_down.weight", x.h), 5 * x.w);
                 if (!cache) sync();
                 continue;
             }
@@ -693,10 +761,9 @@ public:
         for (int i = 0; i < block_count; ++i)
         {
             string b = "layers." + std::to_string(i) + ".", p = b + "proj.";
-            auto qkv = rms_adaln_project_bf16(x, weight(b + "norm1.weight"), mod, 0, weight(p + "qkv.weight", x.h));
-            auto qn = qk_norm_rope_bf16(qkv, 0, x.w, weight(b + "q_norm.weight"), cache[0].pe);
-            auto kn = qk_norm_rope_bf16(qkv, x.w, x.w, weight(b + "k_norm.weight"), cache[0].pe);
-            auto v = slice(qkv, 2 * x.w, x.w, total);
+            Tensor qn, kn, v;
+            rms_adaln_qkv_norm_rope_bf16(x, weight(b + "norm1.weight"), mod, 0, weight(p + "qkv.weight", x.h),
+                                         weight(b + "q_norm.weight"), weight(b + "k_norm.weight"), cache[0].pe, qn, kn, v);
             auto a = alloc(x.w, total, true);
             {
                 auto a0 = row_view(a, 0, n0), a1 = row_view(a, n0, n1);
@@ -704,8 +771,9 @@ public:
                 attend_into(row_view(qn, n0, n1), row_view(kn, n0, n1), row_view(v, n0, n1), a1);
             }
             project_residual_bf16(x, a, weight(p + "o.weight", x.h), mod, 2 * x.w);
-            auto up = rms_adaln_project_bf16(x, weight(b + "norm2.weight"), mod, 3 * x.w, weight(p + "ffn_up_gate.weight", x.h));
-            situ_project_residual_bf16(x, up, weight(p + "ffn_down.weight", x.h), mod, 5 * x.w);
+            rms_adaln_situ_ffn_residual_bf16(x, weight(b + "norm2.weight"), mod, 3 * x.w,
+                                             weight(p + "ffn_up_gate.weight", x.h),
+                                             weight(p + "ffn_down.weight", x.h), 5 * x.w);
         }
         auto img_out = alloc(x.w, 2 * img, true);
         copy_rows(img_out, 0, x, 0, img);
